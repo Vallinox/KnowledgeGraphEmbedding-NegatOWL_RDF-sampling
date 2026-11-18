@@ -316,6 +316,9 @@ class KGEModel(nn.Module):
         '''
         
         model.eval()
+        if not test_triples:
+            logging.warning('Skipping evaluation: the requested split is empty')
+            return {}
         
         if args.countries:
             #Countries S* datasets are evaluated on AUC-PR
@@ -423,3 +426,4 @@ class KGEModel(nn.Module):
                 metrics[metric] = sum([log[metric] for log in logs])/len(logs)
 
         return metrics
+

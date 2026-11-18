@@ -48,9 +48,22 @@ def parse_args(args=None):
     parser.add_argument(
         '--negative_sampling',
         choices=['uniform', 'reasoner'],
-        default='uniform',
+        default=None,
         help='Strategy used to generate corrupted triples during training'
     )
+    parser.add_argument(
+        '--negative_filter', choices=['train', 'train_valid', 'all'], default=None,
+        help='Known triples excluded during training, for either sampler '
+             '(default: train; all explicitly includes validation/test data)'
+    )
+    parser.add_argument(
+        '--reasoner_assume_distinct_entities',
+        action=argparse.BooleanOptionalAction, default=None,
+        help='Opt in to functional/inverse-functional corruptions assuming '
+             'different dataset IDs denote distinct individuals'
+    )
+    parser.add_argument('--seed', type=int, default=None,
+                        help='Random seed (default: 42)')
     parser.add_argument(
         '--reasoner_cache_path',
         type=str,
@@ -115,6 +128,44 @@ def override_config(args):
     args.double_relation_embedding = argparse_dict['double_relation_embedding']
     args.hidden_dim = argparse_dict['hidden_dim']
     args.test_batch_size = argparse_dict['test_batch_size']
+    for name in ('negative_sampling', 'negative_filter', 'seed',
+                 'reasoner_cache_path', 'reasoner_assume_distinct_entities'):
+        if getattr(args, name) is None and name in argparse_dict:
+            setattr(args, name, argparse_dict[name])
+
+
+def configure_sampling(args):
+    defaults = {'negative_sampling': 'uniform', 'negative_filter': 'train',
+                'seed': 42, 'reasoner_assume_distinct_entities': False}
+    for name, value in defaults.items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+
+
+def select_negative_filter(args, train, valid, test):
+    if args.negative_filter == 'train':
+        return train
+    if args.negative_filter == 'train_valid':
+        return train + valid
+    return train + valid + test
+
+
+def seed_worker(worker_id):
+    worker_seed = torch.initial_seed() % (2 ** 32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+def initialize_negative_log(path, resume=False):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if resume and os.path.isfile(path) and os.path.getsize(path):
+        return
+    with open(path, 'w', encoding='utf-8') as fout:
+        fout.write(
+            'mode\tsource\tpositive_head\tpositive_relation\t'
+            'positive_tail\treplaced_entity\tnegative_entity\t'
+            'corrupted_head\tcorrupted_relation\tcorrupted_tail\n'
+        )
     
 def save_model(model, optimizer, save_variable_list, args):
     '''
@@ -150,7 +201,7 @@ def read_triple(file_path, entity2id, relation2id):
     Read triples and map them into ids.
     '''
     triples = []
-    with open(file_path) as fin:
+    with open(file_path, encoding='utf-8') as fin:
         for line in fin:
             h, r, t = line.strip().split('\t')
             triples.append((entity2id[h], relation2id[r], entity2id[t]))
@@ -171,7 +222,8 @@ def set_logger(args):
         level=logging.INFO,
         datefmt='%Y-%m-%d %H:%M:%S',
         filename=log_file,
-        filemode='w'
+        filemode='a' if args.init_checkpoint else 'w',
+        force=True
     )
     console = logging.StreamHandler()
     console.setLevel(logging.INFO)
@@ -210,10 +262,26 @@ def main(args):
     elif args.data_path is None:
         raise ValueError('one of init_checkpoint/data_path must be choosed.')
 
+    configure_sampling(args)
+    random.seed(args.seed)
+    np.random.seed(args.seed % (2 ** 32))
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    if args.max_steps < 1:
+        raise ValueError('--max_steps must be at least 1')
+    if any(value < 1 for value in (
+            args.negative_sample_size, args.batch_size, args.test_batch_size,
+            args.save_checkpoint_steps, args.valid_steps, args.log_steps,
+            args.test_log_steps)):
+        raise ValueError('Batch sizes, sample sizes and step intervals must be positive')
+
     if args.do_train and args.save_path is None:
         raise ValueError('Where do you want to save your trained model?')
+    if not args.do_train and args.init_checkpoint is None:
+        raise ValueError('Evaluation requires --init_checkpoint')
 
-    if args.negative_sampling == 'reasoner':
+    if args.do_train and args.negative_sampling == 'reasoner':
         if args.reasoner_cache_path is None:
             raise ValueError(
                 '--reasoner_cache_path is required with reasoner negative sampling'
@@ -224,14 +292,21 @@ def main(args):
     
     # Write logs to checkpoint and console
     set_logger(args)
+    logging.info('Seed: %d; negative filter: %s', args.seed, args.negative_filter)
+    if args.do_train and args.negative_filter != 'train':
+        logging.warning('Training negative filter uses held-out data: %s',
+                        args.negative_filter)
+    if args.negative_sample_log_path and args.cpu_num >= 2:
+        logging.info('Using a single data-loading process for ordered negative logs')
+        args.cpu_num = 0
     
-    with open(os.path.join(args.data_path, 'entities.dict')) as fin:
+    with open(os.path.join(args.data_path, 'entities.dict'), encoding='utf-8') as fin:
         entity2id = dict()
         for line in fin:
             eid, entity = line.strip().split('\t')
             entity2id[entity] = int(eid)
 
-    with open(os.path.join(args.data_path, 'relations.dict')) as fin:
+    with open(os.path.join(args.data_path, 'relations.dict'), encoding='utf-8') as fin:
         relation2id = dict()
         for line in fin:
             rid, relation = line.strip().split('\t')
@@ -240,7 +315,7 @@ def main(args):
     # Read regions for Countries S* datasets
     if args.countries:
         regions = list()
-        with open(os.path.join(args.data_path, 'regions.list')) as fin:
+        with open(os.path.join(args.data_path, 'regions.list'), encoding='utf-8') as fin:
             for line in fin:
                 region = line.strip()
                 regions.append(entity2id[region])
@@ -269,25 +344,20 @@ def main(args):
     all_true_triples = train_triples + valid_triples + test_triples
 
     reasoner = None
-    if args.negative_sampling == 'reasoner':
+    if args.do_train and args.negative_sampling == 'reasoner':
         reasoner = JenaMaterializedReasoner(
-            args.reasoner_cache_path, train_triples, entity2id, relation2id
+            args.reasoner_cache_path, train_triples, entity2id, relation2id,
+            assume_distinct_entities=args.reasoner_assume_distinct_entities
         )
         logging.info('Reasoner axioms: %s' % reasoner.summary())
 
     id2entity = {idx: entity for entity, idx in entity2id.items()}
     id2relation = {idx: relation for relation, idx in relation2id.items()}
-    if args.negative_sample_log_path is not None:
-        with open(args.negative_sample_log_path, 'w') as fout:
-            fout.write(
-                'mode\tsource\tpositive_head\tpositive_relation\t'
-                'positive_tail\treplaced_entity\tnegative_entity\t'
-                'corrupted_head\tcorrupted_relation\tcorrupted_tail\n'
-            )
-    negative_filter_triples = (
-        all_true_triples
-        if args.negative_sampling == 'reasoner'
-        else train_triples
+    if args.do_train and args.negative_sample_log_path is not None:
+        initialize_negative_log(args.negative_sample_log_path,
+                                resume=bool(args.init_checkpoint))
+    negative_filter_triples = select_negative_filter(
+        args, train_triples, valid_triples, test_triples
     )
     
     kge_model = KGEModel(
@@ -319,6 +389,7 @@ def main(args):
             ),
             batch_size=args.batch_size,
             shuffle=True, 
+            worker_init_fn=seed_worker,
             num_workers=max(0, args.cpu_num//2),
             collate_fn=TrainDataset.collate_fn
         )
@@ -334,6 +405,7 @@ def main(args):
             ),
             batch_size=args.batch_size,
             shuffle=True, 
+            worker_init_fn=seed_worker,
             num_workers=max(0, args.cpu_num//2),
             collate_fn=TrainDataset.collate_fn
         )
@@ -349,7 +421,7 @@ def main(args):
         if args.warm_up_steps:
             warm_up_steps = args.warm_up_steps
         else:
-            warm_up_steps = args.max_steps // 2
+            warm_up_steps = max(1, args.max_steps // 2)
 
     if args.init_checkpoint:
         # Restore model from checkpoint directory
@@ -358,7 +430,9 @@ def main(args):
             os.path.join(args.init_checkpoint, 'checkpoint'),
             map_location=args.device
         )
-        init_step = checkpoint['step']
+        init_step = checkpoint['step'] + (1 if args.do_train else 0)
+        if args.do_train and args.max_steps <= init_step:
+            raise ValueError('--max_steps must exceed the completed checkpoint steps')
         kge_model.load_state_dict(checkpoint['model_state_dict'])
         if args.do_train:
             current_learning_rate = checkpoint['current_learning_rate']
@@ -370,7 +444,7 @@ def main(args):
     
     step = init_step
     
-    logging.info('Start Training...')
+    logging.info('Start Training...' if args.do_train else 'Start Evaluation...')
     logging.info('init_step = %d' % init_step)
     logging.info('batch_size = %d' % args.batch_size)
     logging.info('negative_adversarial_sampling = %d' % args.negative_adversarial_sampling)
@@ -383,7 +457,7 @@ def main(args):
     # Set valid dataloader as it would be evaluated during training
     
     if args.do_train:
-        logging.info('learning_rate = %d' % current_learning_rate)
+        logging.info('learning_rate = %g' % current_learning_rate)
 
         training_logs = []
         
@@ -430,20 +504,36 @@ def main(args):
         }
         save_model(kge_model, optimizer, save_variable_list, args)
         
+    evaluation_results = {}
     if args.do_valid:
         logging.info('Evaluating on Valid Dataset...')
         metrics = kge_model.test_step(kge_model, valid_triples, all_true_triples, args)
+        evaluation_results['valid'] = metrics
         log_metrics('Valid', step, metrics)
     
     if args.do_test:
         logging.info('Evaluating on Test Dataset...')
         metrics = kge_model.test_step(kge_model, test_triples, all_true_triples, args)
+        evaluation_results['test'] = metrics
         log_metrics('Test', step, metrics)
     
     if args.evaluate_train:
         logging.info('Evaluating on Training Dataset...')
         metrics = kge_model.test_step(kge_model, train_triples, all_true_triples, args)
+        evaluation_results['train'] = metrics
         log_metrics('Test', step, metrics)
+
+    result_path = args.save_path or args.init_checkpoint
+    if result_path:
+        with open(os.path.join(result_path, 'metrics.json'), 'w', encoding='utf-8') as fout:
+            json.dump({
+                'seed': args.seed,
+                'negative_sampling': args.negative_sampling,
+                'negative_filter': args.negative_filter,
+                'reasoner_assume_distinct_entities': args.reasoner_assume_distinct_entities,
+                'metrics': evaluation_results,
+            }, fout, indent=2)
         
 if __name__ == '__main__':
     main(parse_args())
+
