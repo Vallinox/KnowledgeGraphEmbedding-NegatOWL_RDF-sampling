@@ -16,7 +16,7 @@ def read_log(path):
     mode_counts = Counter()
     rows = []
 
-    with open(path) as fin:
+    with open(path, encoding='utf-8') as fin:
         reader = csv.DictReader(fin, delimiter='\t')
         for row in reader:
             triple = (
@@ -49,6 +49,10 @@ def summarize(args):
     log = read_log(args.log_path)
     print('Logged corrupted triples: %d' % len(log['rows']))
     print_counts('By source:', log['sources'], args.limit)
+    total = len(log['rows'])
+    if total:
+        for source, count in sorted(log['sources'].items()):
+            print('Logged sample fraction %s: %.2f%%' % (source, 100.0 * count / total))
     print_counts('By mode:', log['modes'], args.limit)
     print_counts('Top corrupted relations:', log['relations'], args.limit)
     print('Examples:')
@@ -128,3 +132,4 @@ def main(args):
 
 if __name__ == '__main__':
     main(parse_args())
+

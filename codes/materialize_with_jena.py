@@ -25,7 +25,7 @@ def parse_args(args=None):
 
 
 def main(args):
-    mvn = shutil.which('mvn')
+    mvn = shutil.which('mvn.cmd' if os.name == 'nt' else 'mvn')
     if mvn is None:
         raise ValueError(
             'Maven was not found. Install maven!'
@@ -38,6 +38,8 @@ def main(args):
     data_path = os.path.abspath(args.data_path)
     ontology_path = os.path.abspath(args.ontology_path)
     output_path = os.path.abspath(args.output_path)
+    if not os.path.isfile(ontology_path):
+        raise ValueError('Ontology file was not found: %s' % ontology_path)
     os.makedirs(output_path, exist_ok=True)
 
     command = [
@@ -45,10 +47,17 @@ def main(args):
         '-q',
         'compile',
         'exec:java',
-        '-Dexec.args=%s %s %s' % (data_path, ontology_path, output_path),
     ]
-    subprocess.check_call(command, cwd=project_path)
+    # Environment values avoid nested shell/Maven quoting, including mvn.cmd
+    # on Windows and dataset paths containing spaces or shell metacharacters.
+    environment = os.environ.copy()
+    environment.update(RONS_DATA_PATH=data_path, RONS_ONTOLOGY_PATH=ontology_path,
+                       RONS_OUTPUT_PATH=output_path)
+    if environment.get('RONS_MAVEN_OFFLINE') == '1':
+        command.insert(1, '-o')
+    subprocess.check_call(command, cwd=project_path, env=environment)
 
 
 if __name__ == '__main__':
     main(parse_args())
+

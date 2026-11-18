@@ -12,6 +12,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.net.URLEncoder;
+import java.net.URI;
+import java.util.Iterator;
 
 import org.apache.jena.rdf.model.InfModel;
 import org.apache.jena.rdf.model.Model;
@@ -24,6 +26,7 @@ import org.apache.jena.rdf.model.Statement;
 import org.apache.jena.rdf.model.StmtIterator;
 import org.apache.jena.reasoner.Reasoner;
 import org.apache.jena.reasoner.ReasonerRegistry;
+import org.apache.jena.reasoner.ValidityReport;
 import org.apache.jena.vocabulary.RDF;
 import org.apache.jena.vocabulary.RDFS;
 import org.apache.jena.vocabulary.OWL;
@@ -33,6 +36,12 @@ public class JenaMaterializer {
     private static final String OWL_NS = "http://www.w3.org/2002/07/owl#";
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 0 && System.getenv("RONS_DATA_PATH") != null
+                && System.getenv("RONS_ONTOLOGY_PATH") != null
+                && System.getenv("RONS_OUTPUT_PATH") != null) {
+            args = new String[] {System.getenv("RONS_DATA_PATH"),
+                System.getenv("RONS_ONTOLOGY_PATH"), System.getenv("RONS_OUTPUT_PATH")};
+        }
         if (args.length != 3) {
             System.err.println(
                 "Usage: mvn exec:java -Dexec.args=\"<data_path> <ontology.ttl> <output_dir>\""
@@ -67,6 +76,34 @@ public class JenaMaterializer {
         Model union = ModelFactory.createUnion(schema, graph);
         Reasoner reasoner = ReasonerRegistry.getOWLReasoner().bindSchema(schema);
         InfModel inferred = ModelFactory.createInfModel(reasoner, union);
+
+        ValidityReport validity = inferred.validate();
+        if (!validity.isValid()) {
+            StringBuilder errors = new StringBuilder();
+            Iterator<ValidityReport.Report> reports = validity.getReports();
+            for (int count = 0; reports.hasNext() && count < 5; count++) {
+                errors.append(reports.next()).append('\n');
+            }
+            throw new IllegalArgumentException(
+                "Jena detected an inconsistent ontology/training graph:\n" + errors
+            );
+        }
+        int constrainedRelations = countConstrainedRelations(inferred, relations);
+        if (constrainedRelations == 0) {
+            throw new IllegalArgumentException(
+                "No dataset relations match domain/range or property constraints. "
+                + "Check ontology IRIs against relations.dict. Absolute IRIs are "
+                + "preserved; plain names use urn:kge:relation:<percent-encoded-name>."
+            );
+        }
+        System.out.printf("Matched constrained relations: %d/%d%n",
+            constrainedRelations, relations.size());
+        if (constrainedRelations < relations.size()) {
+            System.err.println(
+                "Warning: some dataset relations have no recognized constraints; "
+                + "their sampler may fall back to uniform sampling."
+            );
+        }
 
         writeEntityTypes(outputPath.resolve("entity_types.tsv"), inferred, entities);
         writeRelationClasses(
@@ -143,11 +180,34 @@ public class JenaMaterializer {
     }
 
     private static Resource resource(String type, String name) {
+        try {
+            if (URI.create(name).isAbsolute()) {
+                return ModelFactory.createDefaultModel().createResource(name);
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Dataset labels need not be valid IRIs.
+        }
         return ModelFactory.createDefaultModel().createResource(
             KGE + type + ":" + URLEncoder.encode(
                 name, StandardCharsets.UTF_8
-            ).replace("+", "%20")
+            ).replace("+", "%20").replace("*", "%2A").replace("%7E", "~")
         );
+    }
+
+    private static int countConstrainedRelations(
+            Model model, Map<String, Resource> relations) {
+        int count = 0;
+        for (Resource relation : relations.values()) {
+            if (model.contains(relation, RDFS.domain)
+                    || model.contains(relation, RDFS.range)
+                    || model.contains(relation, RDF.type, OWL.FunctionalProperty)
+                    || model.contains(relation, RDF.type, OWL.InverseFunctionalProperty)
+                    || model.contains(relation, RDF.type,
+                        model.createResource(OWL_NS + "IrreflexiveProperty"))) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static void writeEntityTypes(
@@ -328,3 +388,4 @@ public class JenaMaterializer {
     }
 
 }
+

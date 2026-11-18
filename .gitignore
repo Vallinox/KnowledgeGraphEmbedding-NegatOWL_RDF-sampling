@@ -5,9 +5,8 @@ checkpoint
 models/
 models/**
 logs/
-tests/
-tests/**
 logs/**
+experiments/
 data/*/ontology.ttl
 data/*/jena_reasoner/
 data/*/jena_reasoner/**
@@ -16,3 +15,4 @@ jena-materializer/target/**
 __pycache__/
 *.pyc
 .DS_Store
+

@@ -6,6 +6,7 @@ from __future__ import print_function
 
 import numpy as np
 import torch
+import warnings
 
 from torch.utils.data import Dataset
 
@@ -31,6 +32,7 @@ class TrainDataset(Dataset):
         self.negative_sample_log_path = negative_sample_log_path
         self.negative_sample_log_limit = negative_sample_log_limit
         self.negative_sample_log_count = 0
+        self.warned_empty_reasoner = False
         self.count = self.count_frequency(triples)
         self.true_head, self.true_tail = self.get_true_head_and_tail(
             self.filter_triples
@@ -56,6 +58,13 @@ class TrainDataset(Dataset):
                     head, relation, tail
                 )
                 negative_source = 'reasoner_fallback_uniform'
+                if not self.warned_empty_reasoner:
+                    warnings.warn(
+                        'Reasoner has no usable candidates for a training '
+                        'triple in %s; falling back to uniform. Inspect '
+                        'negative-sample logs to measure fallback coverage.' % self.mode
+                    )
+                    self.warned_empty_reasoner = True
             else:
                 negative_source = 'reasoner'
         elif self.negative_sampling == 'uniform':
@@ -95,6 +104,14 @@ class TrainDataset(Dataset):
         )
 
     def _uniform_negative_sample(self, head, relation, tail):
+        true_entities = (self.true_head[(relation, tail)]
+                         if self.mode == 'head-batch'
+                         else self.true_tail[(head, relation)])
+        if len(true_entities) >= self.nentity:
+            raise ValueError(
+                'No negative entities remain after filtering for (%s, %s, %s), %s'
+                % (head, relation, tail, self.mode)
+            )
         negative_sample_list = []
         negative_sample_size = 0
 
@@ -173,7 +190,7 @@ class TrainDataset(Dataset):
             self.negative_sample_log_count += 1
 
         if rows:
-            with open(self.negative_sample_log_path, 'a') as fout:
+            with open(self.negative_sample_log_path, 'a', encoding='utf-8') as fout:
                 for row in rows:
                     fout.write('%s\n' % '\t'.join(row))
 
@@ -293,3 +310,4 @@ class BidirectionalOneShotIterator(object):
         while True:
             for data in dataloader:
                 yield data
+

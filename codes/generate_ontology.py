@@ -6,6 +6,7 @@ from __future__ import print_function
 
 import argparse
 import os
+import re
 from collections import defaultdict
 from urllib.parse import quote
 
@@ -41,7 +42,7 @@ def parse_args(args=None):
 
 def read_relations(data_path):
     relations = []
-    with open(os.path.join(data_path, 'relations.dict')) as fin:
+    with open(os.path.join(data_path, 'relations.dict'), encoding='utf-8') as fin:
         for line in fin:
             _, relation = line.rstrip('\n').split('\t', 1)
             relations.append(relation)
@@ -50,7 +51,7 @@ def read_relations(data_path):
 
 def read_train_triples(data_path):
     triples = []
-    with open(os.path.join(data_path, 'train.txt')) as fin:
+    with open(os.path.join(data_path, 'train.txt'), encoding='utf-8') as fin:
         for line in fin:
             head, relation, tail = line.rstrip('\n').split('\t')
             triples.append((head, relation, tail))
@@ -64,7 +65,18 @@ def turtle_literal(value):
 
 
 def resource_uri(resource_type, value):
+    # Keep dataset IRIs so an external ontology refers to the same resources.
+    # Synthetic classes still use our namespace, even for URI-named relations.
+    if resource_type in ('entity', 'relation') and is_absolute_uri(value):
+        return '<%s>' % value
     return '<urn:kge:%s:%s>' % (resource_type, quote(value, safe=''))
+
+
+def is_absolute_uri(value):
+    return bool(
+        re.match(r'^[A-Za-z][A-Za-z0-9+.-]*:', value)
+        and not re.search(r'[\s<>"{}|\\^`]|%(?![0-9A-Fa-f]{2})', value)
+    )
 
 
 def generate_ontology(
@@ -151,7 +163,7 @@ def main(args):
         min_functional_support=args.min_functional_support,
     )
 
-    with open(output_path, 'w') as fout:
+    with open(output_path, 'w', encoding='utf-8') as fout:
         fout.write(ontology)
 
     print('Generated %s from %d relations and %d triples' % (
@@ -161,3 +173,4 @@ def main(args):
 
 if __name__ == '__main__':
     main(parse_args())
+

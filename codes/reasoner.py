@@ -5,6 +5,7 @@ from __future__ import division
 from __future__ import print_function
 
 import os
+import warnings
 from collections import defaultdict
 
 import numpy as np
@@ -24,8 +25,10 @@ class JenaMaterializedReasoner(object):
       * irreflexive_relations.tsv: relation_name
     '''
 
-    def __init__(self, cache_path, triples, entity2id, relation2id):
+    def __init__(self, cache_path, triples, entity2id, relation2id,
+                 assume_distinct_entities=False):
         self.nentity = len(entity2id)
+        self.assume_distinct_entities = assume_distinct_entities
         self.relation_domain = defaultdict(set)
         self.relation_range = defaultdict(set)
         self.disjoint_classes = defaultdict(set)
@@ -67,6 +70,23 @@ class JenaMaterializedReasoner(object):
             os.path.join(cache_path, 'entity_types.tsv'),
             entity2id
         )
+        if not any((self.relation_domain, self.relation_range,
+                    self.functional_relations, self.inverse_functional_relations,
+                    self.irreflexive_relations)):
+            raise ValueError(
+                'No dataset relations match the Jena cache. Check dataset/ontology '
+                'IRIs and regenerate the cache with materialize_with_jena.py.'
+            )
+        if (self.functional_relations or self.inverse_functional_relations):
+            warnings.warn(
+                'Functional/inverse-functional corruptions %s. OWL does not '
+                'assume different names denote different individuals.' % (
+                    'use the explicit distinct-entity assumption'
+                    if assume_distinct_entities else
+                    'are disabled; opt in with --reasoner_assume_distinct_entities'
+                ),
+                UserWarning,
+            )
         self._infer_entity_types_from_schema(triples)
         self.invalid_head = self._build_invalid_entity_pools(self.relation_domain)
         self.invalid_tail = self._build_invalid_entity_pools(self.relation_range)
@@ -76,7 +96,7 @@ class JenaMaterializedReasoner(object):
         if not os.path.exists(path):
             self._raise_missing_file(path)
 
-        with open(path) as fin:
+        with open(path, encoding='utf-8') as fin:
             for line in fin:
                 relation, relation_class = line.rstrip('\n').split('\t', 1)
                 relation_id = relation2id.get(relation)
@@ -87,7 +107,7 @@ class JenaMaterializedReasoner(object):
         if not os.path.exists(path):
             self._raise_missing_file(path)
 
-        with open(path) as fin:
+        with open(path, encoding='utf-8') as fin:
             for line in fin:
                 first_class, second_class = line.rstrip('\n').split('\t', 1)
                 self.disjoint_classes[first_class].add(second_class)
@@ -102,7 +122,7 @@ class JenaMaterializedReasoner(object):
                 self._raise_missing_file(path)
             return
 
-        with open(path) as fin:
+        with open(path, encoding='utf-8') as fin:
             for line in fin:
                 relation = line.rstrip('\n')
                 relation_id = relation2id.get(relation)
@@ -113,7 +133,7 @@ class JenaMaterializedReasoner(object):
         if not os.path.exists(path):
             self._raise_missing_file(path)
 
-        with open(path) as fin:
+        with open(path, encoding='utf-8') as fin:
             for line in fin:
                 entity, entity_class = line.rstrip('\n').split('\t', 1)
                 entity_id = entity2id.get(entity)
@@ -158,7 +178,8 @@ class JenaMaterializedReasoner(object):
             invalid_head = self.invalid_head.get(
                 relation, np.empty(0, dtype=np.int64)
             )
-            if relation in self.inverse_functional_relations:
+            if (self.assume_distinct_entities
+                    and relation in self.inverse_functional_relations):
                 invalid_head = np.union1d(invalid_head, self.all_entities)
             if relation in self.irreflexive_relations:
                 invalid_head = np.union1d(
@@ -169,7 +190,8 @@ class JenaMaterializedReasoner(object):
             invalid_tail = self.invalid_tail.get(
                 relation, np.empty(0, dtype=np.int64)
             )
-            if relation in self.functional_relations:
+            if (self.assume_distinct_entities
+                    and relation in self.functional_relations):
                 invalid_tail = np.union1d(invalid_tail, self.all_entities)
             if relation in self.irreflexive_relations:
                 invalid_tail = np.union1d(
@@ -190,4 +212,6 @@ class JenaMaterializedReasoner(object):
             ),
             'irreflexive_relations': len(self.irreflexive_relations),
             'typed_entities': len(self.entity_types),
+            'assume_distinct_entities': self.assume_distinct_entities,
         }
+

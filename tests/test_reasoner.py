@@ -128,7 +128,44 @@ class JenaReasonerTest(unittest.TestCase):
                 'hasId': 2,
                 'knows': 3,
             },
+            assume_distinct_entities=True,
         )
+
+    def test_functional_corruptions_require_explicit_identity_assumption(self):
+        self.reasoner.assume_distinct_entities = False
+        # bob is incompatible with Organization, but otherOrg is not proven
+        # different from acme in OWL and must not be added just by functionality.
+        self.assertEqual({0, 1}, set(
+            self.reasoner.negative_entities(0, 0, 2, 'tail-batch')
+        ))
+        self.assertEqual({2, 3}, set(
+            self.reasoner.negative_entities(0, 2, 2, 'head-batch')
+        ))
+
+    def test_generate_ontology_preserves_absolute_relation_iris(self):
+        ontology = generate_ontology(
+            ['http://example.org/worksFor'],
+            [('alice', 'http://example.org/worksFor', 'acme')],
+        )
+        self.assertIn('<http://example.org/worksFor>\n', ontology)
+        self.assertNotIn('<urn:kge:relation:http', ontology)
+
+    def test_empty_cache_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ('relation_domain.tsv', 'relation_range.tsv',
+                         'disjoint_classes.tsv', 'functional_relations.tsv',
+                         'entity_types.tsv'):
+                with open(os.path.join(directory, name), 'w'):
+                    pass
+            with self.assertRaisesRegex(ValueError, 'No dataset relations match'):
+                JenaMaterializedReasoner(directory, self.triples,
+                                        self.entity2id, self.relation2id)
+
+    @unittest.skipIf(TrainDataset is None, 'PyTorch is not installed')
+    def test_saturated_negative_filter_raises_instead_of_looping(self):
+        dataset = TrainDataset([(0, 0, 0), (0, 0, 1)], 2, 1, 4, 'tail-batch')
+        with self.assertRaisesRegex(ValueError, 'No negative entities remain'):
+            dataset[0]
 
     def test_domain_and_inferred_range_generate_invalid_heads(self):
         candidates = self.reasoner.negative_entities(0, 1, 2, 'head-batch')
@@ -253,3 +290,4 @@ class JenaReasonerTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
